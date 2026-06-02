@@ -248,7 +248,12 @@
 // ─────────────────────────────────────────────
 // Config
 // ─────────────────────────────────────────────
-const WS_BASE = 'wss://vi-ai.azurewebsites.net/api/voice/call';
+const WS_BASE = 'ws://vi-ai.azurewebsites.net/api/voice/call';
+
+// Noise gate: RMS threshold (float32 range 0–1).
+// Chunks below this are silence/background noise — not sent to server.
+// 0.015 = ~500/32767 in int16; comfortable for normal mic distance.
+const RMS_THRESHOLD = 0.01;
 
 // ─────────────────────────────────────────────
 // State
@@ -268,9 +273,12 @@ let volRAF     = null;
 let turnState  = 'idle';
 
 // TTS playback
-let ttsChunks  = [];
-let ttsAudio   = null;
-let ttsPlaying = false;
+let ttsChunks      = [];
+let ttsAudio       = null;
+let ttsPlaying     = false;
+// Set when waiting_for_response arrives while TTS still playing.
+// Mic opens in ttsAudio.onended instead of immediately.
+let pendingMicOpen = false;
 
 // ─────────────────────────────────────────────
 // DOM
@@ -330,9 +338,10 @@ function startCall() {
   ws.onerror = () => {};
 
   ws.onclose = () => {
-    wsActive   = false;
-    callActive = false;
-    turnState  = 'idle';
+    wsActive       = false;
+    callActive     = false;
+    turnState      = 'idle';
+    pendingMicOpen = false;
     document.getElementById('inputUserId').disabled = false;
     document.getElementById('inputChatId').disabled = false;
     stopMic();
@@ -397,9 +406,10 @@ function handleMsg(d) {
 
     case 'speech_start':
       // Set visual + turnState synchronously first, then hardware follows
-      ttsChunks  = [];
-      ttsPlaying = true;
-      turnState  = 'agent';
+      ttsChunks      = [];
+      ttsPlaying     = true;
+      pendingMicOpen = false;  // cancel any deferred mic open — agent is speaking again
+      turnState      = 'agent';
       setMicState('agent');   // immediate — no race
       closeMic();             // hardware suspend (fire-and-forget)
       break;
@@ -425,12 +435,23 @@ function handleMsg(d) {
       break;
 
     case 'waiting_for_response':
-      // Set visual + turnState synchronously first, then hardware follows
-      ttsPlaying = false;
-      turnState  = 'user';
-      setMicState('listening');  // immediate — no race
       $silence.style.display = 'none';
-      openMic();                 // hardware resume (fire-and-forget)
+      if (ttsAudio) {
+        // TTS audio still playing — defer mic open until onended + 600ms echo decay
+        pendingMicOpen = true;
+      } else {
+        // No TTS playing, but speaker may have residual reverb from recent playback.
+        // 600ms delay lets room acoustics clear before mic opens.
+        ttsPlaying     = false;
+        pendingMicOpen = false;
+        setTimeout(() => {
+          if (callActive) {
+            turnState = 'user';
+            setMicState('listening');
+            openMic();
+          }
+        }, 600);
+      }
       break;
 
     case 'silence_warning':
@@ -445,8 +466,9 @@ function handleMsg(d) {
 
     case 'call_ending':
     case 'call_ended':
-      callActive = false;
-      turnState  = 'idle';
+      callActive     = false;
+      turnState      = 'idle';
+      pendingMicOpen = false;
       $endBtn.disabled = true;
       closeMic();
       addMsg('system', '📋 ' + (d.message || 'Call ended.'));
@@ -477,7 +499,20 @@ function playTTS() {
     URL.revokeObjectURL(bUrl);
     ttsAudio   = null;
     ttsPlaying = false;
-    // Do NOT open mic here — wait for server's waiting_for_response
+    // Open mic now if waiting_for_response already arrived while audio was playing.
+    // 600ms delay: room acoustics need time to clear after playback ends —
+    // without it, mic opens while echo is still bouncing and ElevenLabs VAD
+    // sees mixed audio → committed_transcript never fires.
+    if (pendingMicOpen && callActive) {
+      pendingMicOpen = false;
+      setTimeout(() => {
+        if (callActive) {
+          turnState = 'user';
+          setMicState('listening');
+          openMic();
+        }
+      }, 600);
+    }
   };
   ttsAudio.play().catch(err => {
     console.warn('Autoplay blocked:', err);
@@ -492,8 +527,9 @@ function stopTTS() {
     ttsAudio.pause();
     ttsAudio = null;
   }
-  ttsChunks  = [];
-  ttsPlaying = false;
+  ttsChunks      = [];
+  ttsPlaying     = false;
+  pendingMicOpen = false;
 }
 
 // ─────────────────────────────────────────────
@@ -528,6 +564,13 @@ async function startMic() {
     scriptProc.onaudioprocess = ev => {
       if (turnState !== 'user' || !callActive || !ws || ws.readyState !== WebSocket.OPEN) return;
       const f32 = ev.inputBuffer.getChannelData(0);
+
+      // Noise gate: compute RMS, drop silent/background chunks
+      let sum = 0;
+      for (let i = 0; i < f32.length; i++) sum += f32[i] * f32[i];
+      const rms = Math.sqrt(sum / f32.length);
+      if (rms < RMS_THRESHOLD) return;
+
       const i16 = float32ToInt16(f32);
       ws.send(i16.buffer);
     };
